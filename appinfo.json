@@ -1,0 +1,10 @@
+{
+  "id": "com.toqqi.doggi",
+  "version": "1.0.0",
+  "vendor": "Toqqi",
+  "type": "web",
+  "main": "index.html",
+  "title": "Doggi",
+  "icon": "doggiWhite.png",
+  "largeIcon": "doggiWhiteLarge.png"
+}

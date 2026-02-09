@@ -1,0 +1,719 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Dog Run</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      background: #f7f7f7;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      height: 100vh;
+      font-family: 'Courier New', monospace;
+      overflow: hidden;
+    }
+    #game-wrapper {
+      position: relative;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    canvas {
+      display: block;
+      background: #fff;
+      image-rendering: pixelated;
+    }
+    #instructions {
+      text-align: center;
+      margin-top: 12px;
+      color: #535353;
+      font-size: 13px;
+    }
+  </style>
+</head>
+<body>
+  <div id="game-wrapper">
+    <canvas id="game" width="800" height="250"></canvas>
+    <div id="instructions">SPACE / UP / TAP to jump &mdash; DOWN to duck</div>
+  </div>
+
+  <script>
+    const canvas = document.getElementById('game');
+    const ctx = canvas.getContext('2d');
+
+    // ── Pixel art sprite definitions ──────────────────────────────────
+    // Each sprite is drawn procedurally so no external assets are needed.
+
+    const COLOR = '#535353';
+    const COLOR_NIGHT = '#e8e8e8';
+
+    // ── Game constants ────────────────────────────────────────────────
+    const GROUND_Y = 200;
+    const GRAVITY = 0.6;
+    const JUMP_FORCE = -12;
+    const INITIAL_SPEED = 6;
+    const MAX_SPEED = 14;
+    const ACCELERATION = 0.001;
+    const NIGHT_TOGGLE_SCORE = 700;
+
+    // ── Game state ────────────────────────────────────────────────────
+    let gameState = 'idle'; // idle | running | gameover
+    let speed = INITIAL_SPEED;
+    let score = 0;
+    let highScore = parseInt(localStorage.getItem('dogHigh') || '0');
+    let frameCount = 0;
+    let nightMode = false;
+    let nightTransition = 0; // 0 = day, 1 = night
+
+    // ── Dog ──────────────────────────────────────────────────────────
+    const dog = {
+      x: 50,
+      y: GROUND_Y + 7,
+      w: 58,
+      h: 48,
+      vy: 0,
+      ducking: false,
+      grounded: true,
+      legFrame: 0,
+    };
+
+    const DUCK_H = 28;
+    const DUCK_W = 62;
+
+    // ── Obstacles ─────────────────────────────────────────────────────
+    let obstacles = [];
+    let nextObstacleTimer = 0;
+
+    const CACTUS_TYPES = [
+      { w: 18, h: 36, type: 'small' },
+      { w: 26, h: 50, type: 'large' },
+      { w: 50, h: 36, type: 'group' },
+    ];
+
+    const PTERA_H = 30;
+    const PTERA_W = 42;
+
+    // ── Ground ────────────────────────────────────────────────────────
+    let groundOffset = 0;
+    const groundSegments = [];
+    function initGround() {
+      groundSegments.length = 0;
+      for (let i = 0; i < 30; i++) {
+        groundSegments.push({
+          x: i * 30,
+          height: Math.random() > 0.6 ? 2 : 0,
+          bump: Math.random() > 0.5,
+        });
+      }
+    }
+    initGround();
+
+    // ── Clouds ────────────────────────────────────────────────────────
+    let clouds = [];
+    function spawnCloud() {
+      clouds.push({
+        x: 820,
+        y: 30 + Math.random() * 60,
+        w: 46,
+        speed: 0.5 + Math.random() * 0.5,
+      });
+    }
+    for (let i = 0; i < 3; i++) {
+      clouds.push({
+        x: 200 + Math.random() * 600,
+        y: 30 + Math.random() * 60,
+        w: 46,
+        speed: 0.5 + Math.random() * 0.5,
+      });
+    }
+
+    // ── Stars (night) ─────────────────────────────────────────────────
+    const stars = [];
+    for (let i = 0; i < 20; i++) {
+      stars.push({ x: Math.random() * 800, y: Math.random() * 120, size: Math.random() > 0.5 ? 2 : 1, blink: Math.random() * Math.PI * 2 });
+    }
+
+    // ── Moon (night) ──────────────────────────────────────────────────
+    const moon = { x: 600, y: 40 };
+
+    // ── Drawing helpers ───────────────────────────────────────────────
+    function getColor() {
+      if (nightTransition <= 0) return COLOR;
+      if (nightTransition >= 1) return COLOR_NIGHT;
+      const t = nightTransition;
+      const r = Math.round(0x53 + (0xe8 - 0x53) * t);
+      const g = Math.round(0x53 + (0xe8 - 0x53) * t);
+      const b = Math.round(0x53 + (0xe8 - 0x53) * t);
+      return `rgb(${r},${g},${b})`;
+    }
+
+    function getBg() {
+      if (nightTransition <= 0) return '#ffffff';
+      if (nightTransition >= 1) return '#1a1a2e';
+      const t = nightTransition;
+      const r = Math.round(255 + (0x1a - 255) * t);
+      const g = Math.round(255 + (0x1a - 255) * t);
+      const b = Math.round(255 + (0x2e - 255) * t);
+      return `rgb(${r},${g},${b})`;
+    }
+
+    function drawRect(x, y, w, h) {
+      ctx.fillRect(Math.round(x), Math.round(y), w, h);
+    }
+
+    // ── Draw Dog ────────────────────────────────────────────────────
+    function drawDog() {
+      ctx.fillStyle = getColor();
+      const dx = dog.x;
+      const dy = dog.y;
+
+      if (dog.ducking && dog.grounded) {
+        // Crouching dog — low, stretched out
+        const ddy = GROUND_Y + 26; // crouched body top
+
+        // Long body
+        drawRect(dx, ddy, 50, 14);
+        // Rump (slightly higher at back)
+        drawRect(dx, ddy - 2, 16, 4);
+
+        // Neck (short, angled forward)
+        drawRect(dx + 44, ddy - 4, 8, 10);
+        // Head (flat)
+        drawRect(dx + 42, ddy - 10, 14, 10);
+        // Long snout
+        drawRect(dx + 54, ddy - 8, 12, 6);
+        // Nose
+        ctx.fillStyle = getBg();
+        drawRect(dx + 64, ddy - 7, 3, 3);
+        ctx.fillStyle = getColor();
+        // Mouth
+        ctx.fillStyle = getBg();
+        drawRect(dx + 54, ddy - 3, 10, 2);
+        ctx.fillStyle = getColor();
+        // Eye
+        ctx.fillStyle = getBg();
+        drawRect(dx + 51, ddy - 8, 3, 3);
+        ctx.fillStyle = getColor();
+        // Floppy ear hanging down (animated bounce)
+        const duckEarBounce = (gameState === 'running')
+          ? Math.sin(dog.legFrame * 3) * 2 : 0;
+        drawRect(dx + 42, ddy - 6 + duckEarBounce, 5, 12);
+        drawRect(dx + 41, ddy + 2 + duckEarBounce * 1.3, 5, 4);
+
+        // Tail (low, flat)
+        drawRect(dx - 8, ddy + 2, 10, 4);
+        drawRect(dx - 12, ddy, 6, 4);
+
+        // Legs (short, swinging back and forth while crouching)
+        const duckLegTop = ddy + 14;
+        const duckLegLen = 8;
+        if (gameState === 'running') {
+          dog.legFrame += 0.15;
+          const dt = dog.legFrame * 3;
+          const dSwingF = Math.sin(dt) * 5;
+          const dSwingB = Math.sin(dt + Math.PI) * 5;
+          drawRect(dx + 8 + dSwingB, duckLegTop, 5, duckLegLen);
+          drawRect(dx + 14 - dSwingB, duckLegTop, 5, duckLegLen);
+          drawRect(dx + 34 + dSwingF, duckLegTop, 5, duckLegLen);
+          drawRect(dx + 40 - dSwingF, duckLegTop, 5, duckLegLen);
+        } else {
+          drawRect(dx + 8, duckLegTop, 5, duckLegLen);
+          drawRect(dx + 14, duckLegTop, 5, duckLegLen);
+          drawRect(dx + 34, duckLegTop, 5, duckLegLen);
+          drawRect(dx + 40, duckLegTop, 5, duckLegLen);
+        }
+      } else {
+        // Standing / running dog — side view, facing right
+        // Reference: dy = top of body zone, feet at ~dy + 48
+
+        // ── Torso (elongated, slightly barrel-shaped) ──
+        drawRect(dx + 2, dy + 6, 40, 18);
+        // Slight chest curve
+        drawRect(dx + 36, dy + 2, 8, 8);
+        // Belly taper
+        drawRect(dx + 6, dy + 24, 32, 2);
+
+        // ── Neck (angled up-forward) ──
+        drawRect(dx + 38, dy - 6, 8, 14);
+        drawRect(dx + 42, dy - 12, 7, 10);
+
+        // ── Head (longer horizontally, dog-shaped) ──
+        drawRect(dx + 38, dy - 22, 16, 14);
+        // Brow ridge
+        drawRect(dx + 42, dy - 24, 10, 4);
+
+        // ── Long snout / muzzle ──
+        drawRect(dx + 52, dy - 20, 14, 8);
+        drawRect(dx + 54, dy - 12, 10, 4);
+        // Nose (black dot at tip)
+        ctx.fillStyle = getBg();
+        drawRect(dx + 64, dy - 19, 3, 4);
+        ctx.fillStyle = getColor();
+        // Mouth line
+        ctx.fillStyle = getBg();
+        drawRect(dx + 54, dy - 13, 10, 2);
+        ctx.fillStyle = getColor();
+
+        // ── Eye ──
+        ctx.fillStyle = getBg();
+        drawRect(dx + 48, dy - 20, 3, 4);
+        ctx.fillStyle = getColor();
+
+        // Dead eye (X) on game over
+        if (gameState === 'gameover') {
+          ctx.fillStyle = getColor();
+          drawRect(dx + 47, dy - 21, 2, 2);
+          drawRect(dx + 51, dy - 21, 2, 2);
+          drawRect(dx + 49, dy - 19, 2, 2);
+          drawRect(dx + 47, dy - 17, 2, 2);
+          drawRect(dx + 51, dy - 17, 2, 2);
+        }
+
+        // ── Floppy ears (hanging down, animated bounce) ──
+        const earBounce = (gameState === 'running' && dog.grounded)
+          ? Math.sin(dog.legFrame * 3) * 3 : 0;
+        drawRect(dx + 37, dy - 20, 6, 6);
+        drawRect(dx + 36, dy - 14 + earBounce, 5, 10);
+        drawRect(dx + 35, dy - 6 + earBounce * 1.4, 4, 5);
+
+        // ── Tail (curving upward, wags when running) ──
+        if (gameState === 'running' && dog.grounded) {
+          const wag = Math.sin(dog.legFrame * 3) * 4;
+          drawRect(dx - 4, dy + 6, 8, 4);
+          drawRect(dx - 8 + wag, dy + 2, 6, 6);
+          drawRect(dx - 10 + wag, dy - 2, 4, 6);
+        } else {
+          drawRect(dx - 4, dy + 6, 8, 4);
+          drawRect(dx - 8, dy + 2, 6, 6);
+          drawRect(dx - 10, dy - 2, 4, 6);
+        }
+
+        // ── Legs (4 legs, shorter, swinging back and forth) ──
+        const legTop = dy + 26;
+        const legLen = 14;
+        const pawH = 3;
+        const groundLine = legTop + legLen;
+
+        if (gameState === 'running' && dog.grounded) {
+          dog.legFrame += 0.15;
+          const t = dog.legFrame * 3;
+          // Sine-based swing: legs move forward/backward along x
+          const swingF = Math.sin(t) * 7;      // front pair offset
+          const swingB = Math.sin(t + Math.PI) * 7; // back pair offset (opposite phase)
+
+          // Back left leg
+          drawRect(dx + 8 + swingB, legTop, 5, legLen);
+          drawRect(dx + 7 + swingB, groundLine, 7, pawH);
+          // Back right leg
+          drawRect(dx + 14 - swingB, legTop, 5, legLen);
+          drawRect(dx + 13 - swingB, groundLine, 7, pawH);
+          // Front left leg
+          drawRect(dx + 30 + swingF, legTop, 5, legLen);
+          drawRect(dx + 29 + swingF, groundLine, 7, pawH);
+          // Front right leg
+          drawRect(dx + 36 - swingF, legTop, 5, legLen);
+          drawRect(dx + 35 - swingF, groundLine, 7, pawH);
+        } else {
+          // Standing still — all 4 legs even
+          drawRect(dx + 8, legTop, 5, legLen);
+          drawRect(dx + 14, legTop, 5, legLen);
+          drawRect(dx + 30, legTop, 5, legLen);
+          drawRect(dx + 36, legTop, 5, legLen);
+          // Paws
+          drawRect(dx + 7, groundLine, 7, pawH);
+          drawRect(dx + 13, groundLine, 7, pawH);
+          drawRect(dx + 29, groundLine, 7, pawH);
+          drawRect(dx + 35, groundLine, 7, pawH);
+        }
+      }
+    }
+
+    // ── Draw Cactus ───────────────────────────────────────────────────
+    function drawCactus(obs) {
+      ctx.fillStyle = getColor();
+      if (obs.cactusType === 'small') {
+        drawRect(obs.x + 4, GROUND_Y + 48 - obs.h, 10, obs.h);
+        drawRect(obs.x, GROUND_Y + 48 - obs.h + 10, 4, 14);
+        drawRect(obs.x + 14, GROUND_Y + 48 - obs.h + 6, 4, 10);
+      } else if (obs.cactusType === 'large') {
+        drawRect(obs.x + 6, GROUND_Y + 48 - obs.h, 14, obs.h);
+        drawRect(obs.x, GROUND_Y + 48 - obs.h + 12, 6, 20);
+        drawRect(obs.x + 20, GROUND_Y + 48 - obs.h + 8, 6, 16);
+      } else {
+        // Group
+        drawRect(obs.x + 4, GROUND_Y + 48 - obs.h, 10, obs.h);
+        drawRect(obs.x, GROUND_Y + 48 - obs.h + 8, 4, 10);
+        drawRect(obs.x + 20, GROUND_Y + 48 - obs.h - 6, 10, obs.h + 6);
+        drawRect(obs.x + 30, GROUND_Y + 48 - obs.h + 4, 4, 12);
+        drawRect(obs.x + 38, GROUND_Y + 48 - obs.h + 2, 10, obs.h - 2);
+        drawRect(obs.x + 48, GROUND_Y + 48 - obs.h + 10, 4, 8);
+      }
+    }
+
+    // ── Draw Pterodactyl ──────────────────────────────────────────────
+    function drawPtera(obs) {
+      ctx.fillStyle = getColor();
+      const px = obs.x;
+      const py = obs.y;
+      // Body
+      drawRect(px + 4, py + 10, 30, 10);
+      // Head / beak
+      drawRect(px + 34, py + 10, 8, 6);
+      // Eye
+      ctx.fillStyle = getBg();
+      drawRect(px + 30, py + 12, 3, 3);
+      ctx.fillStyle = getColor();
+      // Wing animation
+      obs.wingFrame = (obs.wingFrame || 0) + 0.08;
+      if (Math.floor(obs.wingFrame) % 2 === 0) {
+        drawRect(px + 8, py, 18, 10);
+        drawRect(px + 12, py - 6, 10, 6);
+      } else {
+        drawRect(px + 8, py + 20, 18, 8);
+        drawRect(px + 12, py + 28, 10, 4);
+      }
+      // Tail
+      drawRect(px, py + 14, 6, 4);
+    }
+
+    // ── Draw Ground ───────────────────────────────────────────────────
+    function drawGround() {
+      ctx.fillStyle = getColor();
+      drawRect(0, GROUND_Y + 50, 800, 2);
+
+      for (const seg of groundSegments) {
+        const sx = seg.x - groundOffset % 900;
+        const adjusted = ((sx % 900) + 900) % 900 - 50;
+        if (seg.bump) {
+          drawRect(adjusted, GROUND_Y + 54, 3, seg.height + 1);
+        }
+        if (seg.height > 0) {
+          drawRect(adjusted + 8, GROUND_Y + 53, 2, 1);
+        }
+      }
+    }
+
+    // ── Draw Cloud ────────────────────────────────────────────────────
+    function drawCloud(c) {
+      ctx.fillStyle = getColor();
+      ctx.globalAlpha = 0.3;
+      drawRect(c.x, c.y, c.w, 8);
+      drawRect(c.x + 6, c.y - 6, 20, 6);
+      drawRect(c.x + 24, c.y - 10, 14, 10);
+      drawRect(c.x + 4, c.y + 8, 30, 4);
+      ctx.globalAlpha = 1;
+    }
+
+    // ── Draw Stars ────────────────────────────────────────────────────
+    function drawStars() {
+      if (nightTransition <= 0) return;
+      ctx.globalAlpha = nightTransition * 0.7;
+      ctx.fillStyle = '#e8e8e8';
+      for (const s of stars) {
+        s.blink += 0.02;
+        const alpha = (Math.sin(s.blink) + 1) / 2;
+        ctx.globalAlpha = nightTransition * alpha * 0.7;
+        drawRect(s.x, s.y, s.size, s.size);
+      }
+      ctx.globalAlpha = 1;
+    }
+
+    // ── Draw Moon ─────────────────────────────────────────────────────
+    function drawMoon() {
+      if (nightTransition <= 0) return;
+      ctx.globalAlpha = nightTransition * 0.6;
+      ctx.fillStyle = '#e8e8e8';
+      ctx.beginPath();
+      ctx.arc(moon.x, moon.y, 16, 0, Math.PI * 2);
+      ctx.fill();
+      // Crater cutout
+      ctx.fillStyle = getBg();
+      ctx.beginPath();
+      ctx.arc(moon.x + 6, moon.y - 4, 10, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalAlpha = 1;
+    }
+
+    // ── Draw Score ────────────────────────────────────────────────────
+    function drawScore() {
+      ctx.fillStyle = getColor();
+      ctx.font = '14px "Courier New", monospace';
+      ctx.textAlign = 'right';
+      const displayScore = String(Math.floor(score)).padStart(5, '0');
+      let hiText = '';
+      if (highScore > 0) {
+        hiText = 'HI ' + String(highScore).padStart(5, '0') + '  ';
+      }
+      // Blink score every 100 pts
+      const blink = Math.floor(score) % 100 < 3 && score > 10 && gameState === 'running';
+      if (!blink) {
+        ctx.fillText(hiText + displayScore, 790, 24);
+      } else {
+        ctx.fillText(hiText, 790 - ctx.measureText(displayScore).width, 24);
+      }
+    }
+
+    // ── Draw Game Over ────────────────────────────────────────────────
+    function drawGameOver() {
+      ctx.fillStyle = getColor();
+      ctx.font = 'bold 18px "Courier New", monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText('G A M E   O V E R', 400, 100);
+
+      // Restart button
+      ctx.strokeStyle = getColor();
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(400, 140, 16, 0, Math.PI * 2);
+      ctx.stroke();
+      // Arrow icon
+      ctx.beginPath();
+      ctx.moveTo(394, 133);
+      ctx.lineTo(406, 133);
+      ctx.lineTo(406, 130);
+      ctx.lineTo(412, 136);
+      ctx.lineTo(406, 142);
+      ctx.lineTo(406, 139);
+      ctx.lineTo(394, 139);
+      ctx.closePath();
+      ctx.fillStyle = getColor();
+      ctx.fill();
+    }
+
+    // ── Draw start screen ─────────────────────────────────────────────
+    function drawIdle() {
+      ctx.fillStyle = COLOR;
+      ctx.font = '14px "Courier New", monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText('Press SPACE or TAP to start', 400, 100);
+    }
+
+    // ── Collision detection ───────────────────────────────────────────
+    function checkCollision(obs) {
+      let bx, by, bw, bh;
+      if (dog.ducking && dog.grounded) {
+        bx = dog.x + 2;
+        by = GROUND_Y + 18;
+        bw = DUCK_W - 8;
+        bh = DUCK_H - 4;
+      } else {
+        bx = dog.x + 4;
+        by = dog.y - 22;
+        bw = dog.w - 8;
+        bh = dog.h + 20;
+      }
+
+      let ox, oy, ow, oh;
+      if (obs.type === 'ptera') {
+        ox = obs.x + 4;
+        oy = obs.y + 4;
+        ow = PTERA_W - 8;
+        oh = PTERA_H - 8;
+      } else {
+        ox = obs.x + 2;
+        oy = GROUND_Y + 48 - obs.h + 2;
+        ow = obs.w - 4;
+        oh = obs.h - 4;
+      }
+
+      return bx < ox + ow && bx + bw > ox && by < oy + oh && by + bh > oy;
+    }
+
+    // ── Spawn obstacles ───────────────────────────────────────────────
+    function spawnObstacle() {
+      const minGap = Math.max(300, 600 - speed * 20);
+      const maxGap = minGap + 200;
+      nextObstacleTimer = minGap + Math.random() * (maxGap - minGap);
+
+      // Pterodactyls only after score 300
+      if (score > 300 && Math.random() < 0.3) {
+        const heights = [GROUND_Y + 10, GROUND_Y - 20, GROUND_Y - 50];
+        obstacles.push({
+          type: 'ptera',
+          x: 820,
+          y: heights[Math.floor(Math.random() * heights.length)],
+          w: PTERA_W,
+          h: PTERA_H,
+          wingFrame: 0,
+        });
+      } else {
+        const ct = CACTUS_TYPES[Math.floor(Math.random() * CACTUS_TYPES.length)];
+        obstacles.push({
+          type: 'cactus',
+          x: 820,
+          y: GROUND_Y,
+          w: ct.w,
+          h: ct.h,
+          cactusType: ct.type,
+        });
+      }
+    }
+
+    // ── Reset ─────────────────────────────────────────────────────────
+    function resetGame() {
+      dog.y = GROUND_Y + 7;
+      dog.vy = 0;
+      dog.grounded = true;
+      dog.ducking = false;
+      dog.legFrame = 0;
+      obstacles = [];
+      speed = INITIAL_SPEED;
+      score = 0;
+      frameCount = 0;
+      nextObstacleTimer = 100;
+      nightMode = true;
+      nightTransition = 0;
+      gameState = 'running';
+    }
+
+    // ── Input ─────────────────────────────────────────────────────────
+    const keys = {};
+    document.addEventListener('keydown', (e) => {
+      if (e.code === 'Space' || e.code === 'ArrowUp') {
+        e.preventDefault();
+        if (gameState === 'idle') { resetGame(); return; }
+        if (gameState === 'gameover') { resetGame(); return; }
+        if (dog.grounded) {
+          dog.vy = JUMP_FORCE;
+          dog.grounded = false;
+        }
+      }
+      if (e.code === 'ArrowDown') {
+        e.preventDefault();
+        keys.down = true;
+      }
+    });
+
+    document.addEventListener('keyup', (e) => {
+      if (e.code === 'ArrowDown') keys.down = false;
+      // Short jump if space released early
+      if ((e.code === 'Space' || e.code === 'ArrowUp') && dog.vy < -6) {
+        dog.vy = -6;
+      }
+    });
+
+    // Touch / click
+    canvas.addEventListener('touchstart', (e) => {
+      e.preventDefault();
+      if (gameState === 'idle') { resetGame(); return; }
+      if (gameState === 'gameover') { resetGame(); return; }
+      if (dog.grounded) {
+        dog.vy = JUMP_FORCE;
+        dog.grounded = false;
+      }
+    });
+
+    canvas.addEventListener('click', () => {
+      if (gameState === 'idle') { resetGame(); return; }
+      if (gameState === 'gameover') { resetGame(); return; }
+    });
+
+    // ── Main loop ─────────────────────────────────────────────────────
+    function update() {
+      if (gameState !== 'running') return;
+      frameCount++;
+
+      // Speed up
+      speed = Math.min(MAX_SPEED, INITIAL_SPEED + frameCount * ACCELERATION);
+
+      // Score
+      score += speed * 0.02;
+
+      // Night mode toggle
+      if (Math.floor(score) > 0 && Math.floor(score) % NIGHT_TOGGLE_SCORE < 2 && Math.floor(score) > 10) {
+        nightMode = !nightMode;
+      }
+
+      // Night transition
+      if (nightMode && nightTransition < 1) nightTransition = Math.min(1, nightTransition + 0.01);
+      if (!nightMode && nightTransition > 0) nightTransition = Math.max(0, nightTransition - 0.01);
+
+      // Duck
+      dog.ducking = keys.down && dog.grounded;
+      // Fast fall when pressing down in air
+      if (keys.down && !dog.grounded) {
+        dog.vy += 0.8;
+      }
+
+      // Physics
+      if (!dog.grounded) {
+        dog.vy += GRAVITY;
+        dog.y += dog.vy;
+        if (dog.y >= GROUND_Y + 7) {
+          dog.y = GROUND_Y + 7;
+          dog.vy = 0;
+          dog.grounded = true;
+        }
+      }
+
+      // Ground scroll
+      groundOffset += speed;
+
+      // Clouds
+      for (const c of clouds) {
+        c.x -= c.speed;
+      }
+      clouds = clouds.filter(c => c.x > -60);
+      if (Math.random() < 0.005) spawnCloud();
+
+      // Obstacles
+      nextObstacleTimer -= speed;
+      if (nextObstacleTimer <= 0) spawnObstacle();
+
+      for (const obs of obstacles) {
+        obs.x -= speed;
+        if (checkCollision(obs)) {
+          gameState = 'gameover';
+          if (Math.floor(score) > highScore) {
+            highScore = Math.floor(score);
+            localStorage.setItem('dogHigh', String(highScore));
+          }
+        }
+      }
+      obstacles = obstacles.filter(o => o.x > -60);
+    }
+
+    function draw() {
+      // Background
+      ctx.fillStyle = getBg();
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+      // Night elements
+      drawStars();
+      drawMoon();
+
+      // Clouds
+      for (const c of clouds) drawCloud(c);
+
+      // Ground
+      drawGround();
+
+      // Obstacles
+      for (const obs of obstacles) {
+        if (obs.type === 'ptera') drawPtera(obs);
+        else drawCactus(obs);
+      }
+
+      // Dog
+      drawDog();
+
+      // Score
+      if (gameState !== 'idle') drawScore();
+
+      // Overlays
+      if (gameState === 'idle') drawIdle();
+      if (gameState === 'gameover') drawGameOver();
+    }
+
+    function loop() {
+      update();
+      draw();
+      requestAnimationFrame(loop);
+    }
+
+    loop();
+  </script>
+</body>
+</html>
